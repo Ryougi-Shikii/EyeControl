@@ -1,15 +1,14 @@
 """
 mouse_controller.py
 -------------------
-Translates normalised gaze coordinates (0–1) to screen pixels and
-moves / clicks the OS mouse cursor.
+Maps normalised gaze (0–1) from eye_tracker to screen pixels.
 
-Features:
-  - 1-Euro filter for adaptive smoothing (responsive when moving fast,
-    smooth when holding still)
-  - Dead-zone to suppress tremor at centre
-  - pyautogui with FAILSAFE=False and PAUSE=0 for lowest latency
-  - Drag support (mouseDown / mouseUp)
+The gaze signal is already head-pose-based (produced by eye_tracker.py),
+so no mirroring or active-zone remapping is needed here — it's a straight
+[0,1] → [0, screen_size] mapping with a 1-Euro filter for smoothness.
+
+  gaze_x: 0 = looking far left,  1 = looking far right  → cursor x
+  gaze_y: 0 = looking up,        1 = looking down        → cursor y
 """
 
 import math
@@ -17,7 +16,7 @@ import time
 import pyautogui
 
 pyautogui.FAILSAFE = False
-pyautogui.PAUSE    = 0          # remove the 0.1 s default delay
+pyautogui.PAUSE    = 0
 
 
 # ---------------------------------------------------------------------------
@@ -25,47 +24,39 @@ pyautogui.PAUSE    = 0          # remove the 0.1 s default delay
 # ---------------------------------------------------------------------------
 
 class _Euro1D:
-    """One-dimensional 1-Euro filter."""
+    """Adaptive low-pass filter — smooth when still, responsive when moving."""
 
     def __init__(self, min_cutoff: float = 0.5, beta: float = 0.8, d_cutoff: float = 1.0):
         self.min_cutoff = min_cutoff
         self.beta       = beta
         self.d_cutoff   = d_cutoff
-        self._x_prev    = None
-        self._dx_prev   = 0.0
-        self._t_prev    = None
+        self._x         = None
+        self._dx        = 0.0
+        self._t         = None
 
     def __call__(self, x: float, ts: float = None) -> float:
         if ts is None:
             ts = time.time()
+        if self._x is None:
+            self._x = x;  self._t = ts;  return x
 
-        if self._x_prev is None:
-            self._x_prev = x
-            self._t_prev = ts
-            return x
+        dt = ts - self._t
+        if dt <= 0:
+            return self._x
 
-        t_e = ts - self._t_prev
-        if t_e <= 0.0:
-            return self._x_prev
+        a_d  = self._alpha(dt, self.d_cutoff)
+        dx   = (x - self._x) / dt
+        dx_h = a_d * dx + (1 - a_d) * self._dx
 
-        # Derivative estimate
-        a_d  = self._alpha(t_e, self.d_cutoff)
-        dx   = (x - self._x_prev) / t_e
-        dx_h = a_d * dx + (1.0 - a_d) * self._dx_prev
+        a    = self._alpha(dt, self.min_cutoff + self.beta * abs(dx_h))
+        x_h  = a * x + (1 - a) * self._x
 
-        # Adaptive cutoff
-        cutoff = self.min_cutoff + self.beta * abs(dx_h)
-        a      = self._alpha(t_e, cutoff)
-        x_h    = a * x + (1.0 - a) * self._x_prev
-
-        self._x_prev  = x_h
-        self._dx_prev = dx_h
-        self._t_prev  = ts
+        self._x  = x_h;  self._dx = dx_h;  self._t = ts
         return x_h
 
     @staticmethod
-    def _alpha(t_e: float, cutoff: float) -> float:
-        r = 2.0 * math.pi * cutoff * t_e
+    def _alpha(dt, cutoff):
+        r = 2.0 * math.pi * cutoff * dt
         return r / (r + 1.0)
 
 
@@ -75,62 +66,40 @@ class _Euro1D:
 
 class MouseController:
     """
-    Usage:
-        mc = MouseController()
-        mc.move(gaze_x, gaze_y)          # normalised 0-1
-        mc.left_click()
-        mc.right_click()
-        mc.drag_start()
-        mc.drag_end()
-        mc.cleanup()
+    mc = MouseController()
+    mc.move(gaze_x, gaze_y)   # call every frame
+    mc.left_click()
+    mc.right_click()
+    mc.drag_start() / mc.drag_end()
+    mc.cleanup()
     """
 
-    # How much of the gaze range [0,1] maps to the full screen.
-    # < 1.0 means the edges of the screen are reachable with less head movement.
-    GAZE_RANGE_X = 0.60   # only the centre 60 % of the gaze range is "active"
-    GAZE_RANGE_Y = 0.60
-
-    # Dead zone (in normalised units) around gaze centre to suppress tremor
-    DEAD_ZONE = 0.008
+    # Small dead zone around screen centre — suppresses micro-tremor
+    # when holding head still.  In normalised gaze units (0–1).
+    DEAD_ZONE = 0.012
 
     def __init__(self):
         self.screen_w, self.screen_h = pyautogui.size()
-
-        # Separate X / Y filters — tune independently
-        self._fx = _Euro1D(min_cutoff=0.8, beta=1.2, d_cutoff=1.0)
-        self._fy = _Euro1D(min_cutoff=0.8, beta=1.2, d_cutoff=1.0)
-
-        self._last_sx  = self.screen_w  // 2
-        self._last_sy  = self.screen_h  // 2
+        self._fx       = _Euro1D(min_cutoff=1.0, beta=1.5, d_cutoff=1.0)
+        self._fy       = _Euro1D(min_cutoff=1.0, beta=1.5, d_cutoff=1.0)
         self._dragging = False
 
-    # ------------------------------------------------------------------
-    # Movement
     # ------------------------------------------------------------------
 
     def move(self, gaze_x: float, gaze_y: float):
         """
-        gaze_x, gaze_y: normalised iris position [0, 1].
-        Mirrors x so leftward gaze → cursor moves left on screen.
+        gaze_x, gaze_y already in [0,1] head-pose space.
+        No mirroring needed — eye_tracker handles the sign conventions.
         """
         ts = time.time()
 
-        # Map gaze centre [0.5] → screen centre; expand/compress via GAZE_RANGE
-        # Mirror X (camera shows mirrored image)
-        raw_x = 0.5 + (0.5 - gaze_x) / self.GAZE_RANGE_X
-        raw_y = 0.5 + (gaze_y - 0.5) / self.GAZE_RANGE_Y
-
-        # Dead zone around centre (prevents drift when holding still)
-        if abs(raw_x - 0.5) < self.DEAD_ZONE and abs(raw_y - 0.5) < self.DEAD_ZONE:
+        # Dead zone: if both axes are very close to centre, ignore tiny drift
+        if (abs(gaze_x - 0.5) < self.DEAD_ZONE and
+                abs(gaze_y - 0.5) < self.DEAD_ZONE):
             return
 
-        # Clamp to [0, 1]
-        raw_x = max(0.0, min(1.0, raw_x))
-        raw_y = max(0.0, min(1.0, raw_y))
-
-        # Filter
-        sx = self._fx(raw_x * self.screen_w,  ts)
-        sy = self._fy(raw_y * self.screen_h, ts)
+        sx = self._fx(gaze_x * self.screen_w,  ts)
+        sy = self._fy(gaze_y * self.screen_h, ts)
 
         sx = int(max(0, min(self.screen_w  - 1, sx)))
         sy = int(max(0, min(self.screen_h - 1, sy)))
@@ -140,45 +109,30 @@ class MouseController:
         except Exception:
             pass
 
-        self._last_sx, self._last_sy = sx, sy
-
-    # ------------------------------------------------------------------
-    # Click actions
     # ------------------------------------------------------------------
 
     def left_click(self):
-        try:
-            pyautogui.click(button="left")
-        except Exception:
-            pass
+        try: pyautogui.click(button="left")
+        except Exception: pass
 
     def right_click(self):
-        try:
-            pyautogui.click(button="right")
-        except Exception:
-            pass
+        try: pyautogui.click(button="right")
+        except Exception: pass
 
     def drag_start(self):
         if not self._dragging:
-            try:
-                pyautogui.mouseDown(button="left")
-                self._dragging = True
-            except Exception:
-                pass
+            try: pyautogui.mouseDown(button="left"); self._dragging = True
+            except Exception: pass
 
     def drag_end(self):
         if self._dragging:
-            try:
-                pyautogui.mouseUp(button="left")
-                self._dragging = False
-            except Exception:
-                pass
+            try: pyautogui.mouseUp(button="left"); self._dragging = False
+            except Exception: pass
 
     @property
     def is_dragging(self) -> bool:
         return self._dragging
 
     def cleanup(self):
-        """Release drag if app exits while dragging."""
         if self._dragging:
             self.drag_end()
